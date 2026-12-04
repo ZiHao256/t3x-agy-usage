@@ -34,30 +34,60 @@ test("解析 /usage：有消耗、失败、不是 JSON 都报错", () => {
   assert.throws(() => parseUsage(JSON.stringify({ ...fixture, command: { name: "usage" } })), /没有额度分组/);
 });
 
+const isWin = process.platform === "win32";
+const baseEnv = (extra = {}) => ({ PATH: process.env.PATH, ...(isWin ? { ComSpec: process.env.ComSpec, SystemRoot: process.env.SystemRoot } : {}), ...extra });
+
 test("CLI 环境：去掉会换登录方式的变量，HOME 换成影子目录", () => {
-  const env = cliEnv({ PATH: "/bin", GEMINI_API_KEY: "k", GOOGLE_CLOUD_PROJECT: "p", GOOGLE_APPLICATION_CREDENTIALS: "c", GEMINI_HOME: "/x", T3X_SERVER_DIR: "/y", AGY_ACP_CCPA_PROJECT: "p", AGY_ACP_ENABLE_OAUTH: "1", HOME: "/Users/u", N: undefined }, "/shadow");
+  const env = cliEnv({ PATH: "/bin", GEMINI_API_KEY: "k", GOOGLE_CLOUD_PROJECT: "p", GOOGLE_APPLICATION_CREDENTIALS: "c", GEMINI_HOME: "/x", T3X_SERVER_DIR: "/y", AGY_ACP_CCPA_PROJECT: "p", AGY_ACP_ENABLE_OAUTH: "1", HOME: "/Users/u", N: undefined }, "/shadow", "darwin");
   assert.deepEqual(Object.keys(env).sort(), ["AGY_CLI_DISABLE_AUTO_UPDATE", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "BROWSER", "HOME", "PATH", "SSH_CONNECTION"]);
   assert.equal(env.HOME, "/shadow");
   assert.equal(env.AGY_CLI_DISABLE_AUTO_UPDATE, "true");
+
+  const winEnv = cliEnv({ Path: "C:\\bin", Gemini_Api_Key: "k", UserProfile: "C:\\Users\\u", Home: "C:\\Users\\u", GOOGLE_CLOUD_PROJECT: "p" }, "C:\\shadow", "win32");
+  assert.deepEqual(Object.keys(winEnv).sort(), ["AGY_CLI_DISABLE_AUTO_UPDATE", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "BROWSER", "HOME", "Path", "SSH_CONNECTION", "USERPROFILE"]);
+  assert.equal(winEnv.HOME, "C:\\shadow");
+  assert.equal(winEnv.USERPROFILE, "C:\\shadow");
 });
 
 // 假 CLI：记下每次调用的参数和环境，按 MODE 文件输出。
 function fakeCli(dir) {
-  const bin = path.join(dir, "agy");
   const out = path.join(dir, "out.json");
-  fs.writeFileSync(
-    bin,
-    `#!/bin/sh
+  fs.writeFileSync(path.join(dir, "version"), "1.5.14\n");
+  fs.writeFileSync(out, JSON.stringify(fixture));
+  let bin;
+  if (isWin) {
+    const script = path.join(dir, "agy-fake.mjs");
+    fs.writeFileSync(
+      script,
+      `import fs from "node:fs";
+import path from "node:path";
+const dir = ${JSON.stringify(dir)};
+const out = ${JSON.stringify(out)};
+const args = process.argv.slice(2);
+const home = process.env.HOME || "";
+const up = process.env.USERPROFILE || "";
+const target = fs.readlinkSync(path.join(home, ".gemini", "antigravity-cli")).replace(/^\\\\\\\\\\?\\\\/, "").replace(/[\\\\/]+$/, "");
+fs.appendFileSync(path.join(dir, "calls.log"), \`\${args.join(" ")} | HOME=\${home} | USERPROFILE=\${up} | KEY=\${process.env.GEMINI_API_KEY ?? "none"} | FILE=\${process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE ?? ""} | \${target}\\n\`);
+if (args[0] === "--version") { process.stdout.write(fs.readFileSync(path.join(dir, "version"), "utf8")); process.exit(0); }
+setTimeout(() => process.stdout.write(fs.readFileSync(out, "utf8")), 200);
+`,
+    );
+    bin = path.join(dir, "agy.cmd");
+    fs.writeFileSync(bin, `@echo off\r\n"${process.execPath}" "${script}" %*\r\n`);
+  } else {
+    bin = path.join(dir, "agy");
+    fs.writeFileSync(
+      bin,
+      `#!/bin/sh
 echo "$* | HOME=$HOME | KEY=\${GEMINI_API_KEY-none} | FILE=$AGY_CLI_FORCE_FILE_TOKEN_STORAGE | $(readlink "$HOME/.gemini/antigravity-cli")" >> "${dir}/calls.log"
 if [ "$1" = "--version" ]; then cat "${dir}/version"; exit 0; fi
 sleep 0.2
 cat "${out}"
 `,
-    { mode: 0o755 },
-  );
-  fs.writeFileSync(path.join(dir, "version"), "1.5.14\n");
-  fs.writeFileSync(out, JSON.stringify(fixture));
-  const calls = () => (fs.existsSync(path.join(dir, "calls.log")) ? fs.readFileSync(path.join(dir, "calls.log"), "utf8").trim().split("\n") : []);
+      { mode: 0o755 },
+    );
+  }
+  const calls = () => (fs.existsSync(path.join(dir, "calls.log")) ? fs.readFileSync(path.join(dir, "calls.log"), "utf8").trim().split(/\r?\n/) : []);
   return { bin, out, calls };
 }
 
@@ -75,7 +105,7 @@ test("读取：每个实例用自己的影子 HOME，并发合并、一分钟内
     const cli = fakeCli(root);
     let t = 1_000_000;
     const reader = createReader({ dataDir: path.join(root, "data"), now: () => t });
-    const a = { instanceId: "antigravity", profileDirectory: profile(root, "a"), executablePath: cli.bin, environment: { PATH: process.env.PATH, GEMINI_API_KEY: "k" } };
+    const a = { instanceId: "antigravity", profileDirectory: profile(root, "a"), executablePath: cli.bin, environment: baseEnv({ GEMINI_API_KEY: "k" }) };
     const b = { ...a, instanceId: "antigravity_3", profileDirectory: profile(root, "b") };
     const [r1, r2, r3] = await Promise.all([reader.read(a), reader.read(a), reader.read(b)]);
     assert.equal(r1.windows.length, 4);
@@ -83,7 +113,10 @@ test("读取：每个实例用自己的影子 HOME，并发合并、一分钟内
     const usage = cli.calls().filter((l) => l.startsWith("-p "));
     assert.equal(usage.length, 2, "同一实例并发只跑一次");
     assert.equal(cli.calls().filter((l) => l.startsWith("--version")).length, 1, "版本只查一次");
-    for (const l of usage) assert.match(l, /^-p \/usage --output-format json --print-timeout 20s \| HOME=.*\/data\/home\/[0-9a-f]{16} \| KEY=none \| FILE=1 \| .*\/profiles\/[ab]\/antigravity-acp$/);
+    const expectedLine = isWin
+      ? /^-p \/usage --output-format json --print-timeout 20s \| HOME=(.*\\data\\home\\[0-9a-f]{16}) \| USERPROFILE=\1 \| KEY=none \| FILE=1 \| .*\\profiles\\[ab]\\antigravity-acp$/
+      : /^-p \/usage --output-format json --print-timeout 20s \| HOME=.*\/data\/home\/[0-9a-f]{16} \| KEY=none \| FILE=1 \| .*\/profiles\/[ab]\/antigravity-acp$/;
+    for (const l of usage) assert.match(l, expectedLine);
     assert.notEqual(usage[0].split(" | ")[1], usage[1].split(" | ")[1], "两个实例的 HOME 不同");
     assert.equal(r3.windows.length, 4);
     for (const h of fs.readdirSync(path.join(root, "data", "home"))) {
@@ -105,9 +138,15 @@ test("读取：每个实例用自己的影子 HOME，并发合并、一分钟内
     assert.equal((await reader.read(a)).windows.length, 4);
     assert.equal(cli.calls().filter((l) => l.startsWith("-p ")).length, 4);
 
+    // 实例切换目录：只换链接本身，不删原目录里的文件
+    const oldToken = path.join(a.profileDirectory, "antigravity-acp", "antigravity-oauth-token");
+    const a2 = { ...a, profileDirectory: profile(root, "a2") };
+    assert.equal((await reader.read(a2)).windows.length, 4);
+    assert.equal(fs.readFileSync(oldToken, "utf8"), "x", "换链接不能删到原目录里的文件");
+
     // CLI 被原地换掉：重新查版本
     const before = cli.calls().filter((l) => l.startsWith("--version")).length;
-    fs.writeFileSync(cli.bin, fs.readFileSync(cli.bin, "utf8") + "\n# changed\n");
+    fs.writeFileSync(cli.bin, fs.readFileSync(cli.bin, "utf8") + (isWin ? "\r\nrem changed\r\n" : "\n# changed\n"));
     t += 61_000;
     await reader.read(a);
     assert.equal(cli.calls().filter((l) => l.startsWith("--version")).length, before + 1);
@@ -122,7 +161,7 @@ test("读取：新 CLI 第一次读取前一次只跑一个，有消耗就停用
     const cli = fakeCli(root);
     fs.writeFileSync(cli.out, JSON.stringify({ ...fixture, num_turns: 1, usage: { total_tokens: 99 } }));
     const reader = createReader({ dataDir: path.join(root, "data") });
-    const a = { instanceId: "antigravity", profileDirectory: profile(root, "a"), executablePath: cli.bin, environment: { PATH: process.env.PATH } };
+    const a = { instanceId: "antigravity", profileDirectory: profile(root, "a"), executablePath: cli.bin, environment: baseEnv() };
     const b = { ...a, instanceId: "antigravity_3", profileDirectory: profile(root, "b") };
     const [ra, rb] = await Promise.allSettled([reader.read(a), reader.read(b)]);
     const messages = [ra.reason.message, rb.reason.message].sort(); // 谁先排到队不确定
@@ -140,7 +179,7 @@ test("读取：版本太旧、没登录、没有 CLI 路径都不运行 /usage",
     const cli = fakeCli(root);
     fs.writeFileSync(path.join(root, "version"), "antigravity 1.1.10\n");
     const reader = createReader({ dataDir: path.join(root, "data") });
-    const ctx = { instanceId: "antigravity", profileDirectory: profile(root, "a"), executablePath: cli.bin, environment: { PATH: process.env.PATH } };
+    const ctx = { instanceId: "antigravity", profileDirectory: profile(root, "a"), executablePath: cli.bin, environment: baseEnv() };
     await assert.rejects(reader.read(ctx), /1\.1\.10 太旧/);
     await assert.rejects(reader.read({ ...ctx, instanceId: "x", profileDirectory: path.join(root, "none") }), /还没登录/);
     await assert.rejects(reader.read({ ...ctx, instanceId: "y", executablePath: undefined }), /找不到 Antigravity CLI/);
@@ -155,18 +194,34 @@ test("读取：CLI 不理 SIGTERM 也按时结束，之后同一实例还能重�
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "t3x-agy-"));
   try {
     const cli = fakeCli(root);
-    const stuck = path.join(root, "stuck");
-    fs.writeFileSync(stuck, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo 1.5.14; exit 0; fi\ntrap '' TERM\nwhile :; do sleep 1; done\n`, { mode: 0o755 });
+    let stuck;
+    if (isWin) {
+      const script = path.join(root, "stuck.mjs");
+      fs.writeFileSync(script, `if (process.argv[2] === "--version") { console.log("1.5.14"); process.exit(0); }\nsetInterval(() => {}, 1000);\n`);
+      stuck = path.join(root, "stuck.cmd");
+      fs.writeFileSync(stuck, `@echo off\r\n"${process.execPath}" "${script}" %*\r\n`);
+    } else {
+      stuck = path.join(root, "stuck");
+      fs.writeFileSync(stuck, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo 1.5.14; exit 0; fi\ntrap '' TERM\nwhile :; do sleep 1; done\n`, { mode: 0o755 });
+    }
     let t = 0;
     const reader = createReader({ dataDir: path.join(root, "data"), now: () => t, timeoutMs: 1000 });
-    const ctx = { instanceId: "antigravity", profileDirectory: profile(root, "a"), executablePath: stuck, environment: { PATH: process.env.PATH } };
+    const ctx = { instanceId: "antigravity", profileDirectory: profile(root, "a"), executablePath: stuck, environment: baseEnv() };
     const started = Date.now();
     await assert.rejects(reader.read(ctx), /超过 1 秒没有结束/);
     assert(Date.now() - started < 2500, "超时就结算，不等进程（它不理 SIGTERM）退出");
     t += 61_000;
     assert.equal((await reader.read({ ...ctx, executablePath: cli.bin })).windows.length, 4, "超时的那次不会一直占着 inflight");
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    for (let i = 0; ; i++) {
+      try {
+        fs.rmSync(root, { recursive: true, force: true });
+        break;
+      } catch (error) {
+        if (!isWin || i >= 20 || !["EPERM", "EBUSY", "ENOTEMPTY"].includes(error.code)) throw error;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    }
   }
 });
 
@@ -178,7 +233,7 @@ test("状态、立即重读、隐藏窗口、恢复被停掉的 CLI", async () =
     let hidden = [];
     const reader = createReader({ dataDir: path.join(root, "data"), lang: () => lang, hidden: () => hidden });
     assert.deepEqual(reader.status(), { instances: [], blocked: false });
-    const a = { instanceId: "antigravity", profileDirectory: profile(root, "a"), executablePath: cli.bin, environment: { PATH: process.env.PATH, SECRET: "s" } };
+    const a = { instanceId: "antigravity", profileDirectory: profile(root, "a"), executablePath: cli.bin, environment: baseEnv({ SECRET: "s" }) };
     await reader.read(a);
     hidden = ["gemini-5h", "3p-5h"];
     lang = "zh";
@@ -213,7 +268,7 @@ test("边界：全隐藏时照常显示、格式不对的部分跳过、一小�
     const cli = fakeCli(root);
     let t = 1_000_000;
     const reader = createReader({ dataDir: path.join(root, "data"), now: () => t, hidden: () => ["gemini-weekly", "gemini-5h", "3p-weekly", "3p-5h"] });
-    const a = { instanceId: "antigravity", profileDirectory: profile(root, "a"), executablePath: cli.bin, environment: { PATH: process.env.PATH } };
+    const a = { instanceId: "antigravity", profileDirectory: profile(root, "a"), executablePath: cli.bin, environment: baseEnv() };
     assert.equal((await reader.read(a)).windows.length, 4, "全被关掉时照常显示");
     const bad = structuredClone(fixture);
     bad.command.data.groups[0].buckets = 5;
@@ -241,10 +296,31 @@ test("恢复运行后，恢复前就在跑的读取成功了也不能把 CLI 标
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "t3x-agy-"));
   try {
     // MODE=slow 慢一点成功、MODE=spent 报有消耗；每次运行记 start / end，看有没有重叠
-    const bin = path.join(root, "agy");
     fs.writeFileSync(path.join(root, "ok.json"), JSON.stringify(fixture));
     fs.writeFileSync(path.join(root, "spent.json"), JSON.stringify({ ...fixture, num_turns: 1, usage: { total_tokens: 3 } }));
-    fs.writeFileSync(bin, `#!/bin/sh
+    let bin;
+    if (isWin) {
+      const script = path.join(root, "agy-race.mjs");
+      fs.writeFileSync(
+        script,
+        `import fs from "node:fs";
+import path from "node:path";
+const root = ${JSON.stringify(root)};
+if (process.argv[2] === "--version") { console.log("1.5.14"); process.exit(0); }
+const mode = process.env.MODE || "";
+fs.appendFileSync(path.join(root, "runs.log"), \`start \${mode}\\n\`);
+const delay = mode === "slow" ? 600 : mode === "pair" ? 300 : 0;
+setTimeout(() => {
+  fs.appendFileSync(path.join(root, "runs.log"), \`end \${mode}\\n\`);
+  process.stdout.write(fs.readFileSync(path.join(root, mode === "spent" ? "spent.json" : "ok.json"), "utf8"));
+}, delay);
+`,
+      );
+      bin = path.join(root, "agy.cmd");
+      fs.writeFileSync(bin, `@echo off\r\n"${process.execPath}" "${script}" %*\r\n`);
+    } else {
+      bin = path.join(root, "agy");
+      fs.writeFileSync(bin, `#!/bin/sh
 if [ "$1" = "--version" ]; then echo 1.5.14; exit 0; fi
 echo "start $MODE" >> "${root}/runs.log"
 [ "$MODE" = slow ] && sleep 0.6
@@ -252,8 +328,9 @@ echo "start $MODE" >> "${root}/runs.log"
 echo "end $MODE" >> "${root}/runs.log"
 if [ "$MODE" = spent ]; then cat "${root}/spent.json"; else cat "${root}/ok.json"; fi
 `, { mode: 0o755 });
+    }
     const reader = createReader({ dataDir: path.join(root, "data") });
-    const ctx = (name, MODE) => ({ instanceId: name, profileDirectory: profile(root, name), executablePath: bin, environment: { PATH: process.env.PATH, MODE } });
+    const ctx = (name, MODE) => ({ instanceId: name, profileDirectory: profile(root, name), executablePath: bin, environment: baseEnv({ MODE }) });
     await reader.read(ctx("first", "ok")); // 先确认安全
     const slow = reader.read(ctx("slow", "slow"));
     await assert.rejects(reader.read(ctx("bad", "spent")), /当成了对话/);
@@ -261,7 +338,7 @@ if [ "$MODE" = spent ]; then cat "${root}/spent.json"; else cat "${root}/ok.json
     await slow; // 恢复前就在跑的这次成功了
     fs.writeFileSync(path.join(root, "runs.log"), "");
     await Promise.all([reader.read(ctx("p1", "pair")), reader.read(ctx("p2", "pair"))]);
-    const log = fs.readFileSync(path.join(root, "runs.log"), "utf8").trim().split("\n");
+    const log = fs.readFileSync(path.join(root, "runs.log"), "utf8").trim().split(/\r?\n/);
     assert.deepEqual(log, ["start pair", "end pair", "start pair", "end pair"], "恢复后第一次读取前一次只跑一个");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

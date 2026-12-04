@@ -18,7 +18,8 @@ const MIN_VERSION = [1, 1, 11]; // 更早的版本不认识 /usage，会把它�
 const ARGS = ["-p", "/usage", "--output-format", "json", "--print-timeout", "20s"];
 // 这些变量会让 CLI 改用 API key、Vertex 或别的目录登录，读到的就不是这个实例的账号了。
 // AGY_ACP_* 是 T3 给 ACP 进程用的（项目、OAuth 开关、存储），T3 自己启动 CLI 前也会去掉。
-const DROP_ENV = /^(GEMINI_API_KEY|GOOGLE_\w*|GCLOUD_PROJECT|CLOUDSDK_CORE_PROJECT|GEMINI_HOME|AGY_ACP_\w*|ELECTRON_RUN_AS_NODE|T3X_SERVER_DIR)$/;
+const IS_WIN = process.platform === "win32";
+const DROP_ENV = /^(GEMINI_API_KEY|GOOGLE_\w*|GCLOUD_PROJECT|CLOUDSDK_CORE_PROJECT|GEMINI_HOME|AGY_ACP_\w*|ELECTRON_RUN_AS_NODE|T3X_SERVER_DIR)$/i;
 const FAMILY = [
   ["gemini-", { zh: "Gemini", en: "Gemini" }],
   ["3p-", { zh: "Claude 与 GPT（共用）", en: "Claude & GPT (shared)" }],
@@ -79,25 +80,63 @@ export function toWindows(groups, lang = "en") {
   return windows;
 }
 
-/** 给 CLI 的环境：去掉会换登录方式的变量；HOME 指向影子目录，让 CLI 读这个实例的登录。 */
-export function cliEnv(base, home) {
-  const env = Object.fromEntries(Object.entries(base ?? {}).filter(([k, v]) => typeof v === "string" && !DROP_ENV.test(k)));
-  return {
-    ...env,
+/** 给 CLI 的环境：去掉会换登录方式的变量；HOME（Windows 上同步 USERPROFILE）指向影子目录，让 CLI 读这个实例的登录。 */
+export function cliEnv(base, home, platform = process.platform) {
+  const win = platform === "win32";
+  const overrides = {
     HOME: home,
+    ...(win ? { USERPROFILE: home } : {}),
     AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", // 读实例目录里的 token 文件，不碰系统钥匙串里的默认账号
     AGY_CLI_DISABLE_AUTO_UPDATE: "true", // 只认 true；写 1 照样自动更新
     BROWSER: "false",
     SSH_CONNECTION: "127.0.0.1 0 127.0.0.1 0", // 登录失效时不弹浏览器
   };
+  const overrideKeys = win ? new Set(Object.keys(overrides).map((k) => k.toUpperCase())) : null;
+  const env = Object.fromEntries(
+    Object.entries(base ?? {}).filter(([k, v]) => typeof v === "string" && !DROP_ENV.test(k) && (!overrideKeys || !overrideKeys.has(k.toUpperCase()))),
+  );
+  return {
+    ...env,
+    ...overrides,
+  };
 }
 
 class SpentError extends Error {}
-const firstLine = (text) => String(text ?? "").trim().split("\n")[0].slice(0, 300);
+const firstLine = (text) => String(text ?? "").trim().split(/\r?\n/)[0].slice(0, 300);
+
+const normalizeLinkTarget = (p) => {
+  const clean = IS_WIN ? p.replace(/^\\\\\?\\/, "") : p;
+  const resolved = path.resolve(clean);
+  return IS_WIN ? resolved.toLowerCase() : resolved;
+};
+
+async function removeLink(link) {
+  const st = await fs.lstat(link).catch((error) => (error.code === "ENOENT" ? null : Promise.reject(error)));
+  if (!st) return;
+  if (st.isSymbolicLink()) await fs.unlink(link);
+  else await fs.rm(link, { recursive: true, force: true });
+}
+
+function terminateChild(child) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  if (IS_WIN && child.pid) {
+    const tk = spawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], { stdio: "ignore", windowsHide: true });
+    tk.on("error", () => child.kill());
+    const t = setTimeout(() => child.kill(), KILL_GRACE_MS);
+    child.once("close", () => clearTimeout(t));
+    return;
+  }
+  child.kill("SIGTERM");
+  const t = setTimeout(() => child.kill("SIGKILL"), KILL_GRACE_MS);
+  child.once("close", () => clearTimeout(t));
+}
 
 function run(file, args, { env, cwd, children, timeoutMs }) {
   return new Promise((resolve, reject) => {
-    const child = spawn(file, args, { env, cwd, stdio: ["ignore", "pipe", "pipe"] });
+    const cmdShim = IS_WIN && /\.(cmd|bat)$/i.test(file);
+    const child = cmdShim
+      ? spawn(process.env.ComSpec || "cmd.exe", ["/d", "/c", file, ...args], { env, cwd, stdio: ["ignore", "pipe", "pipe"], windowsHide: true })
+      : spawn(file, args, { env, cwd, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     children.add(child);
     let stdout = "";
     let stderr = "";
@@ -110,8 +149,7 @@ function run(file, args, { env, cwd, children, timeoutMs }) {
     };
     // 不等 close：进程不理 SIGTERM、或者后代进程攥着输出管道时 close 可能永远不来。
     const stop = (message) => {
-      child.kill("SIGTERM");
-      setTimeout(() => child.kill("SIGKILL"), KILL_GRACE_MS); // 不 unref：哪怕后台要退出了也先把它杀掉
+      terminateChild(child);
       finish(reject, new Error(message));
     };
     const timer = setTimeout(() => stop(`CLI 超过 ${timeoutMs / 1000} 秒没有结束`), timeoutMs);
@@ -187,9 +225,11 @@ export function createReader({ dataDir, log = () => {}, now = Date.now, timeoutM
     await fs.mkdir(path.join(gemini, "config"), { recursive: true, mode: 0o700 });
     const link = path.join(gemini, "antigravity-cli");
     const target = path.join(profileDirectory, "antigravity-acp");
-    if ((await fs.readlink(link).catch(() => null)) !== target) {
-      await fs.rm(link, { force: true });
-      await fs.symlink(target, link);
+    const existing = await fs.readlink(link).catch(() => null);
+    const same = existing !== null && (IS_WIN ? normalizeLinkTarget(existing) === normalizeLinkTarget(target) : existing === target);
+    if (!same) {
+      await removeLink(link);
+      await fs.symlink(target, link, IS_WIN ? "junction" : undefined);
     }
     return home;
   }
@@ -287,10 +327,7 @@ export function createReader({ dataDir, log = () => {}, now = Date.now, timeoutM
     },
     dispose() {
       disposed = true;
-      for (const child of children) {
-        child.kill("SIGTERM");
-        setTimeout(() => child.kill("SIGKILL"), KILL_GRACE_MS);
-      }
+      for (const child of children) terminateChild(child);
     },
   };
 }
