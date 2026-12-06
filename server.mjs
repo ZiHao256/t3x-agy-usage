@@ -1,7 +1,8 @@
 // Antigravity 官方额度：T3 Code Extensions 的后台扩展（在 T3 后台里运行）。
 // 每个 T3 Antigravity 实例跑一次官方 CLI 的 /usage 斜杠命令（不发消息、不耗 token），换算成 T3 额度面板的窗口。
 // 不读 token、不直接请求 Google：登录状态由 CLI 自己从这个实例的配置目录读。
-// 设置面板（web.js）经 host.server.call 调这里的 status / reread / unblock / setHidden（apiVersion 6）。
+// 设置面板（web.js）经 host.server.call 调这里的 status / reread / unblock / setHidden / setReader（apiVersion 6）。
+// 由谁读可以切换：T3 Code 0.1.14 起 T3 自己也读（官方 CLI 的 agy usage，CLI 1.5.22 起），切到 T3 时撤掉登记的来源，宿主就交回 T3 自己读。
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
@@ -29,6 +30,7 @@ const WINDOWS = {
 };
 const QUOTA = { zh: "额度", en: "Quota" };
 const ID_RE = /^[\w.:-]{1,80}$/; // 和宿主规整额度窗口时认的 id 一致
+const READERS = ["extension", "t3"]; // 由这个扩展读，或交回 T3 自己读
 
 /** CLI 的 JSON 输出 → T3 的额度窗口，标签按 lang（"zh" | "en"）。 */
 export function parseUsage(stdout, lang = "en") {
@@ -304,10 +306,10 @@ export function cleanHidden(ids) {
 async function loadConfig(dataDir, log) {
   try {
     const saved = JSON.parse(await fs.readFile(path.join(dataDir, "config.json"), "utf8"));
-    return { hidden: cleanHidden(saved?.hidden ?? []) };
+    return { hidden: cleanHidden(saved?.hidden ?? []), reader: saved?.reader === "t3" ? "t3" : "extension" };
   } catch (error) {
     if (error.code !== "ENOENT") log(`设置读不出来，用默认值：${error.message}`);
-    return { hidden: [] };
+    return { hidden: [], reader: "extension" };
   }
 }
 
@@ -322,18 +324,40 @@ async function saveConfig(dataDir, config) {
 export async function activate(t3x) {
   const config = await loadConfig(t3x.dataDir, t3x.log);
   const reader = createReader({ dataDir: t3x.dataDir, log: t3x.log, lang: t3x.lang, hidden: () => config.hidden });
-  t3x.usage.registerSource({ driver: "antigravity", read: reader.read });
-  const state = () => ({ ...reader.status(), hidden: config.hidden });
-  let saving = Promise.resolve(); // 一次只存一份，内存和磁盘按同样的顺序更新
-  t3x.handle("status", state);
-  t3x.handle("setHidden", async (ids) => {
-    const hidden = cleanHidden(ids);
+  let source = null; // 登记来源时宿主给的撤销函数；交回 T3 时为 null
+  const applyReader = (value) => {
+    if (value === "extension") source ??= t3x.usage.registerSource({ driver: "antigravity", read: reader.read });
+    else if (source) {
+      source();
+      source = null;
+    }
+  };
+  applyReader(config.reader);
+  const state = () => ({ ...reader.status(), hidden: config.hidden, reader: config.reader });
+  let saving = Promise.resolve(); // 一次只存一份，内存、磁盘和登记状态按同样的顺序更新
+  const save = (patch) => {
     const job = saving.then(async () => {
-      await saveConfig(t3x.dataDir, { ...config, hidden });
-      config.hidden = hidden;
+      const next = { ...config, ...patch };
+      applyReader(next.reader); // 先登记：来源被别的扩展占着时直接报错，设置不变
+      try {
+        await saveConfig(t3x.dataDir, next);
+      } catch (error) {
+        applyReader(config.reader);
+        throw error;
+      }
+      Object.assign(config, patch);
     });
     saving = job.catch(() => {});
-    await job;
+    return job;
+  };
+  t3x.handle("status", state);
+  t3x.handle("setHidden", async (ids) => {
+    await save({ hidden: cleanHidden(ids) });
+    return state();
+  });
+  t3x.handle("setReader", async (value) => {
+    if (!READERS.includes(value)) throw new Error(`读取方式只能是 ${READERS.join(" / ")}`);
+    await save({ reader: value });
     return state();
   });
   t3x.handle("reread", async () => {

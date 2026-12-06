@@ -283,6 +283,14 @@ test("设置：并发保存时内存和磁盘一致", async () => {
   }
 });
 
+test("plugin.json：名字、描述在宿主的长度上限内（name 60、description 300）", () => {
+  const manifest = JSON.parse(fs.readFileSync(new URL("../plugin.json", import.meta.url), "utf8"));
+  for (const m of [manifest, ...Object.values(manifest.locales ?? {})]) {
+    assert.ok([...m.name].length <= 60, m.name);
+    assert.ok([...m.description].length <= 300, `${[...m.description].length} 字：${m.description}`);
+  }
+});
+
 test("activate：登记来源和设置面板的调用，隐藏的窗口存进数据目录", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "t3x-agy-"));
   try {
@@ -292,8 +300,8 @@ test("activate：登记来源和设置面板的调用，隐藏的窗口存进数
     const off = await activate(t3x(seen, handlers));
     assert.equal(seen[0].driver, "antigravity");
     assert.equal(typeof off, "function");
-    assert.deepEqual(Object.keys(handlers).sort(), ["reread", "setHidden", "status", "unblock"]);
-    assert.deepEqual(await handlers.status(), { instances: [], blocked: false, hidden: [] });
+    assert.deepEqual(Object.keys(handlers).sort(), ["reread", "setHidden", "setReader", "status", "unblock"]);
+    assert.deepEqual(await handlers.status(), { instances: [], blocked: false, hidden: [], reader: "extension" });
     assert.deepEqual((await handlers.setHidden(["3p-5h", "3p-5h", "../x", 1])).hidden, ["3p-5h"]);
     await assert.rejects(async () => handlers.setHidden("3p-5h"), /数组/);
     const again = {};
@@ -305,6 +313,61 @@ test("activate：登记来源和设置面板的调用，隐藏的窗口存进数
     assert.deepEqual((await broken.status()).hidden, [], "设置文件坏了用默认值");
     assert.equal(cleanHidden(Array.from({ length: 40 }, (_, i) => `w${i}`)).length, 32);
     off();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("读取方式：交回 T3 时撤销来源，换回来重新登记，选择存进数据目录", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "t3x-agy-"));
+  try {
+    const live = new Set();
+    const t3x = (handlers) => ({
+      dataDir: path.join(root, "data"),
+      log() {},
+      lang: () => "en",
+      usage: { registerSource: (s) => (live.add(s), () => live.delete(s)) },
+      handle: (name, fn) => (handlers[name] = fn),
+    });
+    const handlers = {};
+    await activate(t3x(handlers));
+    assert.equal(live.size, 1, "默认由扩展读");
+    assert.equal((await handlers.setReader("t3")).reader, "t3");
+    assert.equal(live.size, 0, "交回 T3：撤销来源");
+    await handlers.setReader("t3");
+    assert.equal(live.size, 0);
+    await assert.rejects(async () => handlers.setReader("cli"), /读取方式/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(root, "data", "config.json"), "utf8")).reader, "t3");
+
+    live.clear();
+    const again = {};
+    await activate(t3x(again));
+    assert.equal(live.size, 0, "重新启用后还是交给 T3，不登记");
+    assert.equal((await again.setReader("extension")).reader, "extension");
+    assert.equal(live.size, 1, "换回扩展：重新登记");
+    await again.setReader("extension");
+    assert.equal(live.size, 1, "不重复登记");
+
+    // 来源被别的扩展占着：切回扩展报错，设置和登记都不变
+    await again.setReader("t3");
+    const taken = {};
+    await activate({ ...t3x(taken), usage: { registerSource() { throw new Error("antigravity 的额度已经由 other 接手"); } } });
+    await assert.rejects(async () => taken.setReader("extension"), /已经由 other 接手/);
+    assert.equal((await taken.status()).reader, "t3");
+    assert.equal(JSON.parse(fs.readFileSync(path.join(root, "data", "config.json"), "utf8")).reader, "t3");
+
+    // 存不下来：撤销这次登记
+    live.clear();
+    const readonly = {};
+    await activate(t3x(readonly));
+    fs.chmodSync(path.join(root, "data"), 0o500);
+    try {
+      await assert.rejects(async () => readonly.setReader("extension"));
+    } finally {
+      fs.chmodSync(path.join(root, "data"), 0o700);
+    }
+    assert.equal(live.size, 0, "保存失败时撤销登记");
+    assert.equal((await readonly.status()).reader, "t3");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

@@ -1,4 +1,4 @@
-// 设置面板：各实例最近一次读取的结果、立即重读、恢复被停掉的 CLI，以及额度面板里显示哪些窗口。
+// 设置面板：由谁读（这个扩展或 T3 自己），各实例最近一次读取的结果、立即重读、恢复被停掉的 CLI，以及额度面板里显示哪些窗口。
 // 数据都在后台（server.mjs），经 host.server.call 取（apiVersion 6）。
 const { React, h } = host;
 
@@ -32,6 +32,33 @@ function Settings({ ui }) {
   const known = new Map();
   for (const i of instances) for (const w of i.windows ?? []) known.set(w.id, w.label);
   const shown = [...known.keys()].filter((id) => !hidden.includes(id)).length;
+  const READERS = {
+    extension: () => host.t("这个扩展（CLI 的 /usage）", "This extension (the CLI’s /usage)"),
+    t3: () => host.t("T3 自己（agy usage）", "T3 itself (agy usage)"),
+  };
+  const reader = state?.reader ?? "extension";
+  const readerSection = h(
+    ui.Section,
+    { title: host.t("由谁读取", "Who reads the limits") },
+    h(ui.Row, {
+      title: host.t("读取方式", "Reader"),
+      description: host.t(
+        "T3 Code 0.1.14 起自己也会用官方 CLI 的 agy usage 读额度（CLI 要 1.5.22 以上）。交给 T3 时这个扩展不再运行 CLI。T3 0.1.13 不会自己读，选它面板里就没有 Antigravity 额度；0.1.12 会换回它自己拿 token 调接口的读取。",
+        "Since T3 Code 0.1.14, T3 can read these limits itself with the official CLI’s agy usage (CLI 1.5.22 or newer). When T3 reads them, this extension stops running the CLI. T3 0.1.13 doesn’t read them itself, so the panel shows no Antigravity limits; 0.1.12 goes back to its own token-based reader.",
+      ),
+      control: h(
+        ui.Select,
+        { value: reader, disabled: !state || !!busy, onValueChange: (v) => v && v !== reader && Object.hasOwn(READERS, v) && run("setReader", v) },
+        h(ui.SelectTrigger, { size: "sm", className: "w-full sm:w-64", "aria-label": host.t("读取方式", "Reader") }, h(ui.SelectValue, null, READERS[reader]())),
+        h(
+          ui.SelectPopup,
+          { align: "end", alignItemWithTrigger: false },
+          Object.entries(READERS).map(([id, label]) => h(ui.SelectItem, { key: id, value: id }, label())),
+        ),
+      ),
+    }),
+  );
+  if (state?.reader === "t3") return h(React.Fragment, null, error ? h(ui.Alert, { variant: "error" }, h(ui.AlertDescription, null, error)) : null, readerSection);
 
   const rows = instances.map((i) =>
     h(ui.Row, {
@@ -56,6 +83,7 @@ function Settings({ ui }) {
     React.Fragment,
     null,
     error ? h(ui.Alert, { variant: "error" }, h(ui.AlertDescription, null, error)) : null,
+    readerSection,
     h(
       ui.Section,
       { title: host.t("读取状态", "Status") },
