@@ -2,7 +2,7 @@
   "id": "agy-usage",
   "apiVersion": 6,
   "name": "Antigravity 官方额度",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "T3 额度面板里的 Antigravity 额度由官方 CLI 的 /usage 读取：每个实例用自己的登录，不发消息、不耗 token，不拿 token 直接调接口。T3 0.1.13 自己不读，装了它面板里才有；0.1.14 起 T3 也会用 agy usage 读，设置里可以交回 T3。设置里还能看每个实例的读取结果、立即重读、选面板里显示哪些额度。",
   "author": "t3-extensions",
   "repository": "https://github.com/ZiHao256/t3x-agy-usage",

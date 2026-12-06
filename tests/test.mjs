@@ -30,6 +30,10 @@ test("解析 /usage：有消耗、失败、不是 JSON 都报错", () => {
   assert.throws(() => parseUsage(JSON.stringify({ ...fixture, usage: undefined })), /当成了对话/);
   assert.throws(() => parseUsage(JSON.stringify({ ...fixture, command: { ...fixture.command, name: "status" } })), /不是 \/usage 的结果/);
   assert.throws(() => parseUsage(JSON.stringify({ ...fixture, status: "ERROR", response: "Eligibility check failed: not available in your location\nmore" })), /^Error: Eligibility check failed: not available in your location$/);
+  // CLI 1.5.20 的真实输出：原因在 error，response 为空，第二行起是验证链接（不显示）
+  const ineligible = { ...fixture, status: "ERROR", response: "", error: "Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue.\n\nPlease verify your account in your browser to continue:\nhttps://accounts.google.com/x" };
+  assert.throws(() => parseUsage(JSON.stringify(ineligible)), /^Error: Eligibility check failed: Your current account is not eligible for Antigravity\. Verify your account to continue\.$/);
+  assert.throws(() => parseUsage(JSON.stringify({ ...fixture, status: "ERROR", response: "" })), /^Error: CLI 返回 ERROR$/);
   assert.throws(() => parseUsage("Please sign in"), /没有输出 JSON：Please sign in/);
   assert.throws(() => parseUsage(JSON.stringify({ ...fixture, command: { name: "usage" } })), /没有额度分组/);
 });

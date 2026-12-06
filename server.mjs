@@ -49,7 +49,8 @@ function checkUsage(stdout) {
   const usage = out?.usage ?? {};
   const spent = out?.num_turns !== 0 || typeof usage.total_tokens !== "number" || Object.values(usage).some((n) => typeof n === "number" && n !== 0);
   if (spent) throw new SpentError(`CLI 可能把 /usage 当成了对话（${out?.num_turns} 轮，用量 ${JSON.stringify(out?.usage)}）`);
-  if (out.status !== "SUCCESS") throw new Error(firstLine(out.response) || `CLI 返回 ${out.status}`);
+  // 失败原因在 error 里（response 是空的），比如账号要先在浏览器里验证
+  if (out.status !== "SUCCESS") throw new Error(firstLine(out.error) || firstLine(out.response) || `CLI 返回 ${out.status}`);
   if (out.command?.name !== "usage") throw new Error(`CLI 返回的不是 /usage 的结果：${out.command?.name}`);
   const groups = out.command.data?.groups;
   if (!Array.isArray(groups)) throw new Error("CLI 的 /usage 输出里没有额度分组");
