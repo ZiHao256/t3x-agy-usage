@@ -159,6 +159,27 @@ test("读取：每个实例用自己的影子 HOME，并发合并、一分钟内
   }
 });
 
+test("读取：影子 HOME 里该放链接的地方成了真目录时报错，不删里面的文件", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "t3x-agy-"));
+  try {
+    const cli = fakeCli(root);
+    let t = 0;
+    const reader = createReader({ dataDir: path.join(root, "data"), now: () => t });
+    const a = { instanceId: "antigravity", profileDirectory: profile(root, "a"), executablePath: cli.bin, environment: baseEnv() };
+    await reader.read(a);
+    const [home] = fs.readdirSync(path.join(root, "data", "home"));
+    const link = path.join(root, "data", "home", home, ".gemini", "antigravity-cli");
+    fs.unlinkSync(link);
+    fs.mkdirSync(link);
+    fs.writeFileSync(path.join(link, "keep"), "x");
+    t += 61_000;
+    await assert.rejects(reader.read(a));
+    assert.equal(fs.readFileSync(path.join(link, "keep"), "utf8"), "x", "不递归删：万一这是没认出来的 junction，删的就是真登录");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("读取：新 CLI 第一次读取前一次只跑一个，有消耗就停用，并发的其他实例不跟着跑", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "t3x-agy-"));
   try {

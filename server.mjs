@@ -117,7 +117,7 @@ async function removeLink(link) {
   const st = await fs.lstat(link).catch((error) => (error.code === "ENOENT" ? null : Promise.reject(error)));
   if (!st) return;
   if (st.isSymbolicLink()) await fs.unlink(link);
-  else await fs.rm(link, { recursive: true, force: true });
+  else await fs.rm(link, { force: true }); // 不递归：真目录就报错停下，万一是没认出来的 junction，递归会删到真登录
 }
 
 function terminateChild(child) {
